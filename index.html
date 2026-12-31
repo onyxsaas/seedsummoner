@@ -23,9 +23,23 @@ button{background:#7b5cff;color:#fff}
 #dex td{padding:8px 2px;text-align:right;border-bottom:1px solid #fff2}
 #dex td:nth-child(2){text-align:left}
 #dex tbody tr{cursor:pointer}
+#showMoves{position:fixed;top:46px;right:8px}
+#learn{position:fixed;inset:0;z-index:1;overflow:auto;background:#171426}
+#learn[hidden]{display:none}
+#learn p{position:sticky;top:0;margin:0;padding:6px 8px;background:#171426;display:flex;justify-content:space-between;align-items:center}
+#learn table{width:100%;border-collapse:collapse;font-size:13px}
+#learn th,#learn td{padding:9px 4px;text-align:right;border-bottom:1px solid #fff2}
+#learn th:nth-child(2),#learn td:nth-child(2),#learn th:nth-child(3),#learn td:nth-child(3){text-align:left}
+.t{padding:2px 7px;border-radius:6px;font-size:12px}
+.Fire{background:#d94b4f}.Water{background:#3f7fd0}.Earth{background:#8a6a35}.Physical{background:#6b6b75}
 </style>
 <header id="name">Summoning…</header>
 <table id="stats" aria-label="Base stats"></table>
+<button id="showMoves">Moves</button>
+<div id="learn" role="dialog" aria-label="Level up moves" hidden>
+<p><b id="learnTitle"></b><button id="closeMoves">Close</button></p>
+<table><thead><tr><th>Lv.</th><th>Move</th><th>Type</th><th>Power</th><th>Acc.</th><th>PP</th></tr></thead><tbody></tbody></table>
+</div>
 <footer>
 <input id="seed" inputmode="numeric" aria-label="Seed number">
 <button id="go">Build</button>
@@ -231,18 +245,81 @@ async function baseStats(seed){
   const strength = 35 + 75*(rng()+rng())/2; // overall power, mid values most common
   return LABELS.map(() => Math.max(10, Math.min(200, Math.round(strength*(.55 + .9*rng())))));
 }
+// ---- Moves: the same list as attack-generator.html with seed 1 ----
+const ATTACKS = 999;
+const WORDS = {
+  Fire: ['Ember Flame Blaze Cinder Scorch Magma Inferno Solar Ash Pyre Kindle Molten Lava Phoenix Flare Charcoal Sunfire Spark', 'Fang Burst Lash Wheel Storm Claw Breath Spiral Nova Flare Rush Pillar Blast Comet Roar Whirl Meteor Arrow'],
+  Water: ['Aqua Tide Bubble Torrent Rain Brine Frost Mist Abyss Coral Ripple Geyser Ocean Glacier River Pearl Monsoon Reef', 'Jet Whip Pulse Surge Splash Cannon Veil Fang Spiral Crash Lance Vortex Wave Stream Drop Fist Cyclone Harpoon'],
+  Earth: ['Stone Mud Sand Quake Boulder Crystal Root Dust Iron Clay Thorn Canyon Granite Fossil Moss Terra Obsidian Bramble', 'Toss Slide Spike Crush Wall Fissure Barrage Lance Stomp Burial Drill Upheaval Smash Hammer Quake Shard Avalanche Grip'],
+  Physical: ['Quick Heavy Wild Twin Brute Iron Savage Sweeping Rising Reckless Focus Feral Double Mighty Swift Raging Flying Crushing', 'Tackle Slash Punch Kick Bite Slam Headbutt Swipe Charge Combo Strike Pounce Jab Rush Claw Throw Smash Lunge']
+};
+const chart = {Fire:'Earth', Earth:'Water', Water:'Fire'}; // attacker type beats this creature type
+
+function generateMoves(rng){
+  const int = n => Math.floor(rng()*n);
+  const shuffle = a => { for(let i=a.length-1;i>0;i--){ const j=int(i+1); [a[i],a[j]]=[a[j],a[i]]; } return a; };
+  const used = new Set(), moves = [];
+  Object.entries(WORDS).forEach(([type, [first, second]], t) => {
+    const names = shuffle(first.split(' ').flatMap(a => second.split(' ').map(b => a + ' ' + b)));
+    const want = Math.floor(ATTACKS/4) + (t < ATTACKS%4 ? 1 : 0);
+    for(let i=0, n=0; n<want; i++){
+      if(used.has(names[i])) continue; // e.g. "Iron Lance" style overlaps between types
+      used.add(names[i]); n++;
+      const power = 20 + 5*Math.floor((rng()+rng())/2*27); // 20-150, mid values most common
+      // stronger moves are less accurate and have fewer uses
+      const accuracy = power <= 60 ? 100 : Math.max(60, 100 - 5*int(1 + Math.floor((power-50)/15)));
+      const pp = Math.max(5, 5*Math.round((165-power)/25) + 5*int(2));
+      moves.push({name:names[i], type, power, accuracy, pp, strongAgainst:chart[type] ?? null});
+    }
+  });
+  return shuffle(moves).map((m,i) => ({id:i+1, ...m}));
+}
+
+const moveList = makeRng(1, 'attacks', 32768).then(generateMoves);
+const badge = type => `<span class="t ${type}">${type}</span>`;
+
+async function learnset(seed){
+  const [rng, all] = await Promise.all([makeRng(seed, 'learnset', 1024), moveList]);
+  const int = n => Math.floor(rng()*n);
+  const type = ['Fire','Water','Earth'][int(3)];
+  const taken = new Set();
+  // pick an unused move of this type whose power is close to the target
+  const pick = (kind, power) => {
+    const free = all.filter(m => m.type === kind && !taken.has(m.id));
+    const near = free.filter(m => Math.abs(m.power - power) <= 10);
+    const pool = near.length ? near : free;
+    const move = pool[int(pool.length)];
+    taken.add(move.id);
+    return move;
+  };
+  const set = [{level:1, ...pick('Physical', 35)}, {level:1, ...pick(type, 35)}];
+  const count = 10 + int(5);
+  let level = 1;
+  for(let i=0;i<count;i++){
+    level += 3 + int(3);
+    const power = 40 + 90*i/(count-1); // later moves hit harder
+    set.push({level, ...pick(rng() < .65 ? type : 'Physical', power)});
+  }
+  return {type, set};
+}
+
 const sum = a => a.reduce((x,y) => x+y, 0);
 const input = document.querySelector('#seed'), title = document.querySelector('#name');
 let latest = 0;
+const learnPanel = document.querySelector('#learn');
+document.querySelector('#showMoves').onclick = () => learnPanel.hidden = false;
+document.querySelector('#closeMoves').onclick = () => learnPanel.hidden = true;
 
 async function summon(seed){
   seed = String(seed).replace(/\D/g,'') || '0';
   input.value = seed;
   const id = ++latest;
-  const [rng, stats] = await Promise.all([makeRng(seed), baseStats(seed)]);
+  const [rng, stats, learned] = await Promise.all([makeRng(seed), baseStats(seed), learnset(seed)]);
   if(id !== latest) return;
   document.querySelector('#stats').innerHTML = [...stats.map((v,i) => [LABELS[i], v]), ['Total', sum(stats)], ['Average', (sum(stats)/6).toFixed(1)]]
-    .map(([k,v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+    .map(([k,v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('') + `<tr><td>Type</td><td>${badge(learned.type)}</td></tr>`;
+  document.querySelector('#learn tbody').innerHTML = learned.set.map(m => `<tr><td>${m.level}</td><td>${m.name}</td><td>${badge(m.type)}</td><td>${m.power}</td><td>${m.accuracy}</td><td>${m.pp}</td></tr>`).join('');
+
   if(monster){
     scene.remove(monster);
     monster.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
@@ -252,6 +329,7 @@ async function summon(seed){
   monster.position.y = baseY;
   scene.add(monster);
   title.textContent = m.name;
+  document.querySelector('#learnTitle').textContent = `${m.name} · moves by level up`;
   const box = new THREE.Box3().setFromObject(monster);
   const size = box.getBoundingSphere(new THREE.Sphere());
   const fov = Math.tan(THREE.MathUtils.degToRad(20)) * Math.min(1, camera.aspect);
@@ -311,6 +389,7 @@ body.onclick = e => {
   const row = e.target.closest('tr');
   if(row){ dex.hidden = true; run(row.dataset.seed); }
 };
+
 function resize(){
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = innerWidth/innerHeight;
