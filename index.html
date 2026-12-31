@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monster Generator</title>
+<style>
+body{margin:0;overflow:hidden;background:#171426;color:#fff;font:16px system-ui}
+canvas{display:block;touch-action:none}
+header{position:fixed;top:12px;width:100%;text-align:center;font-size:22px;pointer-events:none}
+footer{position:fixed;bottom:12px;left:8px;right:8px;display:flex;gap:6px;justify-content:center}
+input,button{font:inherit;padding:10px;border:0;border-radius:8px}
+input{width:9em;min-width:0}
+button{background:#7b5cff;color:#fff}
+</style>
+<header id="name">Summoning…</header>
+<footer>
+<input id="seed" inputmode="numeric" aria-label="Seed number">
+<button id="go">Build</button>
+<button id="rand">Random</button>
+</footer>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+// Seeded randomness: SHA-256(seed) becomes an AES-CTR key; its keystream is the RNG.
+async function makeRng(seed){
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('monster:' + seed));
+  const key = await crypto.subtle.importKey('raw', hash, 'AES-CTR', false, ['encrypt']);
+  const bytes = await crypto.subtle.encrypt({name:'AES-CTR', counter:new Uint8Array(16), length:64}, key, new Uint8Array(8192));
+  const words = new Uint32Array(bytes);
+  let i = 0;
+  return () => words[i++ % words.length] / 2**32;
+}
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, .1, 100);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 1.2;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x443366, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 2);
+sun.position.set(4, 8, 5);
+sun.castShadow = true;
+Object.assign(sun.shadow.camera, {left:-6, right:6, top:6, bottom:-6});
+scene.add(sun);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(4, 48), new THREE.MeshStandardMaterial({color:0x2d2845}));
+floor.rotation.x = -Math.PI/2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+let monster, wings = [], tail = [], baseY = 0;
+const V = (x,y,z) => new THREE.Vector3(x,y,z);
+const UP = V(0,1,0);
+
+function build(rng){
+  const R = (a,b) => a + rng()*(b-a);
+  const N = (a,b) => Math.floor(R(a, b+1));
+  const P = a => a[N(0, a.length-1)];
+  const g = new THREE.Group();
+  wings = []; tail = [];
+
+  const hue = rng();
+  const mat = (color, rough=.65) => new THREE.MeshStandardMaterial({color, roughness:rough, side:THREE.DoubleSide});
+  const hsl = (h,s,l) => new THREE.Color().setHSL(h % 1, s, l);
+  const skin = mat(hsl(hue, R(.45,.85), R(.35,.6)));
+  const accent = mat(hsl(hue + P([.08,.33,.5,.67]), .7, R(.45,.65)));
+  const bone = mat(0xf3e9d2, .4), white = mat(0xffffff, .2), dark = mat(0x120810, .3);
+
+  const add = (geo, m, pos, parent=g) => {
+    const o = new THREE.Mesh(geo, m);
+    o.position.copy(pos); o.castShadow = true; parent.add(o); return o;
+  };
+  const ball = (r, m, pos, parent) => add(new THREE.SphereGeometry(r, 24, 16), m, pos, parent);
+  const cone = (r, h, m, base, dir) => {
+    const d = dir.clone().normalize();
+    const o = add(new THREE.ConeGeometry(r, h, 12), m, base.clone().addScaledVector(d, h/2));
+    o.quaternion.setFromUnitVectors(UP, d); return o;
+  };
+  const limb = (a, b, r) => {
+    const d = b.clone().sub(a);
+    const o = add(new THREE.CylinderGeometry(r*.75, r, d.length(), 12), skin, a.clone().add(b).multiplyScalar(.5));
+    o.quaternion.setFromUnitVectors(UP, d.normalize());
+    ball(r*.85, skin, b);
+  };
+
+  // Body
+  const s = V(R(.7,1.2), R(.6,1.3), R(.7,1.3));
+  ball(1, skin, V(0,0,0)).scale.copy(s);
+  const onBody = d => d.normalize().multiply(s);
+
+  // Head
+  const hr = R(.5,.85);
+  const h = V(0, s.y*.8 + hr*R(.2,.7), s.z*R(.35,.75));
+  ball(hr, skin, h);
+  const onHead = (x,y,z,k=1) => V(x,y,z).normalize().multiplyScalar(hr*k).add(h);
+
+  // Eyes
+  const eyes = P([1,2,2,2,3,4,5]);
+  const er = hr * R(.14,.25) * (eyes === 1 ? 1.7 : eyes > 3 ? .75 : 1);
+  const iris = mat(hsl(rng(), .9, .5), .2);
+  for(let i=0;i<eyes;i++){
+    const x = eyes === 1 ? 0 : (i/(eyes-1) - .5) * 1.3;
+    const y = .3 + (eyes > 2 && i % 2 ? .25 : 0);
+    const d = V(x,y,1).normalize(), p = onHead(x,y,1,.98);
+    ball(er, white, p);
+    ball(er*.55, iris, p.clone().addScaledVector(d, er*.65));
+    ball(er*.28, dark, p.clone().addScaledVector(d, er*1.08));
+  }
+
+  // Mouth and teeth
+  const mw = R(.35,.7);
+  ball(hr*mw, dark, onHead(0,-.35,1,.86)).scale.set(1, R(.25,.55), .45);
+  const teeth = N(2,7), tl = hr*R(.12,.3);
+  for(let i=0;i<teeth;i++){
+    const x = (i/(teeth-1) - .5) * mw * 1.4;
+    cone(hr*.06, tl, bone, onHead(x,-.22,1,1.04), V(0,-1,.15));
+  }
+
+  // Horns
+  const horns = N(0,3), hl = R(.3,.9), hw = R(.08,.2);
+  if(horns === 1 || horns === 3) cone(hw, hl, bone, onHead(0,1,.2,.9), V(0,1,.4));
+  if(horns >= 2) for(const x of [-1,1]) cone(hw, hl, bone, onHead(x*.7,.8,0,.9), V(x*R(.3,1),1,R(-.5,.3)));
+
+  // Legs
+  const pairs = N(1,3), leg = R(.4,1.1), lr = R(.13,.28), ground = -s.y - leg;
+  for(let i=0;i<pairs;i++){
+    const z = pairs === 1 ? 0 : (i/(pairs-1) - .5) * s.z * 1.3;
+    for(const x of [-1,1]){
+      const hip = V(x*s.x*.55, -s.y*.5, z*.8);
+      const foot = V(x*s.x*R(.75,.95), ground + lr*.6, z);
+      limb(hip, foot, lr);
+      for(const t of [-1,0,1]) cone(lr*.25, lr*.9, bone, foot.clone().add(V(t*lr*.5, -lr*.15, lr*.65)), V(t*.3,-.2,1));
+    }
+  }
+
+  // Arms
+  if(rng() < .65){
+    const al = R(.5,1), ar = lr*.7;
+    for(const x of [-1,1]){
+      const shoulder = V(x*s.x*.85, s.y*.2, s.z*.25);
+      const elbow = shoulder.clone().add(V(x*al*.6, -al*.3, 0));
+      const hand = elbow.clone().add(V(x*al*.15, -al*.15, al*.55));
+      limb(shoulder, elbow, ar); limb(elbow, hand, ar*.8);
+      for(const t of [-1,0,1]) cone(ar*.25, ar*1.6, bone, hand, V(t*.5,-.2,1));
+    }
+  }
+
+  // Wings
+  if(rng() < .4){
+    const w = R(1,2.2);
+    const shape = new THREE.Shape();
+    shape.moveTo(0,0); shape.lineTo(w*.5,w*.6); shape.lineTo(w,w*.45);
+    shape.quadraticCurveTo(w*.75,w*.15, w*.8,-w*.25);
+    shape.quadraticCurveTo(w*.55,0, w*.4,-w*.3);
+    shape.quadraticCurveTo(w*.25,-w*.05, 0,-w*.15);
+    for(const x of [-1,1]){
+      const pivot = new THREE.Group();
+      pivot.position.set(x*s.x*.45, s.y*.45, -s.z*.65);
+      pivot.scale.x = x; g.add(pivot);
+      add(new THREE.ShapeGeometry(shape), accent, V(0,0,0), pivot);
+      wings.push(pivot);
+    }
+  }
+
+  // Tail
+  if(rng() < .7){
+    const n = N(6,14), r0 = R(.2,.4), curl = R(-.02,.12);
+    let p = V(0, -s.y*.25, -s.z*.9);
+    for(let i=0;i<n;i++){
+      const r = r0*(1 - i/(n+2));
+      tail.push(ball(r, skin, p));
+      p = p.clone().add(V(0, Math.max(curl*(i-3), -.05), -r*.9));
+      p.y = Math.max(p.y, ground + r);
+    }
+    if(rng() < .6) ball(r0*.55, accent, V(0,0,-r0*.3), tail[n-1]);
+  }
+
+  // Back spikes
+  if(rng() < .55){
+    const n = N(3,8), len = R(.2,.55);
+    for(let i=0;i<n;i++){
+      const a = .1 + i/n*1.6;
+      const d = V(0, Math.cos(a), -Math.sin(a));
+      cone(.12, len, accent, onBody(d.clone()).multiplyScalar(.96), d);
+    }
+  }
+
+  // Spots
+  const spots = rng() < .6 ? N(8,30) : 0;
+  for(let i=0;i<spots;i++){
+    const d = V(R(-1,1), R(-1,1), R(-1,1)).normalize();
+    const o = ball(R(.06,.17), accent, onBody(d.clone()));
+    o.scale.z = .25;
+    o.lookAt(o.position.clone().add(d.divide(s)));
+  }
+
+  const syl = ['gor','zu','mak','thra','bli','vex','nok','ru','grim','oz','ka','fen','snu','dra','mog','yil'];
+  let name = '';
+  for(let i=N(2,3);i--;) name += P(syl);
+  return {g, ground, name: name[0].toUpperCase() + name.slice(1)};
+}
+
+const input = document.querySelector('#seed'), title = document.querySelector('#name');
+let latest = 0;
+
+async function summon(seed){
+  seed = String(seed).replace(/\D/g,'') || '0';
+  input.value = seed;
+  const id = ++latest;
+  const rng = await makeRng(seed);
+  if(id !== latest) return;
+  if(monster){
+    scene.remove(monster);
+    monster.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+  }
+  const m = build(rng);
+  monster = m.g; baseY = -m.ground;
+  monster.position.y = baseY;
+  scene.add(monster);
+  title.textContent = m.name;
+  const box = new THREE.Box3().setFromObject(monster);
+  const size = box.getBoundingSphere(new THREE.Sphere());
+  const fov = Math.tan(THREE.MathUtils.degToRad(20)) * Math.min(1, camera.aspect);
+  const dist = size.radius / Math.sin(Math.atan(fov));
+  controls.target.copy(size.center);
+  camera.position.copy(size.center).add(V(.5,.25,1).normalize().multiplyScalar(dist));
+  try { history.replaceState(null, '', '#' + seed); } catch {}
+}
+
+const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+const run = seed => summon(seed).catch(e => title.textContent = 'Error: ' + e.message);
+document.querySelector('#go').onclick = () => run(input.value);
+document.querySelector('#rand').onclick = () => run(randomSeed());
+input.onkeydown = e => { if(e.key === 'Enter') run(input.value); };
+
+function resize(){
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+run(location.hash.slice(1) || randomSeed());
+
+renderer.setAnimationLoop(ms => {
+  const t = ms/1000;
+  if(monster) monster.position.y = baseY + (wings.length ? .15 + Math.sin(t*3)*.12 : 0);
+  if(monster) monster.scale.y = 1 + Math.sin(t*2)*.012;
+  wings.forEach((w,i) => w.rotation.y = (i ? -1 : 1) * (.3 + Math.sin(t*6)*.4));
+  tail.forEach((p,i) => p.position.x = Math.sin(t*2.5 - i*.4) * i*.035);
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</html>
