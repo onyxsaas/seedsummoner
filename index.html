@@ -11,23 +11,41 @@ footer{position:fixed;bottom:12px;left:8px;right:8px;display:flex;gap:6px;justif
 input,button{font:inherit;padding:10px;border:0;border-radius:8px}
 input{width:9em;min-width:0}
 button{background:#7b5cff;color:#fff}
+#stats{position:fixed;top:46px;left:8px;background:#0007;border-radius:8px;padding:6px 8px;font-size:12px;pointer-events:none}
+#stats td{padding:0 4px}
+#stats td+td{text-align:right}
+#dex{position:fixed;inset:0;overflow:auto;background:#171426}
+#dex[hidden]{display:none}
+#dex p{position:sticky;top:0;margin:0;padding:6px 8px;height:44px;box-sizing:border-box;background:#171426;display:flex;justify-content:space-between;align-items:center}
+#dex p button{padding:6px 12px}
+#dex table{width:100%;border-collapse:collapse;font-size:12px}
+#dex th{position:sticky;top:44px;background:#332b55;padding:8px 2px;cursor:pointer}
+#dex td{padding:8px 2px;text-align:right;border-bottom:1px solid #fff2}
+#dex td:nth-child(2){text-align:left}
+#dex tbody tr{cursor:pointer}
 </style>
 <header id="name">Summoning…</header>
+<table id="stats" aria-label="Base stats"></table>
 <footer>
 <input id="seed" inputmode="numeric" aria-label="Seed number">
 <button id="go">Build</button>
 <button id="rand">Random</button>
+<button id="list">List</button>
 </footer>
+<div id="dex" hidden>
+<p><span id="progress" role="status"></span><button id="close">Close</button></p>
+<table><thead><tr></tr></thead><tbody></tbody></table>
+</div>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 <script type="module">
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 
 // Seeded randomness: SHA-256(seed) becomes an AES-CTR key; its keystream is the RNG.
-async function makeRng(seed){
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('monster:' + seed));
+async function makeRng(seed, kind = 'monster', size = 8192){
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(kind + ':' + seed));
   const key = await crypto.subtle.importKey('raw', hash, 'AES-CTR', false, ['encrypt']);
-  const bytes = await crypto.subtle.encrypt({name:'AES-CTR', counter:new Uint8Array(16), length:64}, key, new Uint8Array(8192));
+  const bytes = await crypto.subtle.encrypt({name:'AES-CTR', counter:new Uint8Array(16), length:64}, key, new Uint8Array(size));
   const words = new Uint32Array(bytes);
   let i = 0;
   return () => words[i++ % words.length] / 2**32;
@@ -206,6 +224,14 @@ function build(rng){
   return {g, ground, name: name[0].toUpperCase() + name.slice(1)};
 }
 
+const COLUMNS = ['#','Name','HP','Atk','Def','SpA','SpD','Spe','Total','Avg'];
+const LABELS = ['HP','Attack','Defense','Sp. Atk','Sp. Def','Speed'];
+async function baseStats(seed){
+  const rng = await makeRng(seed, 'stats', 64);
+  const strength = 35 + 75*(rng()+rng())/2; // overall power, mid values most common
+  return LABELS.map(() => Math.max(10, Math.min(200, Math.round(strength*(.55 + .9*rng())))));
+}
+const sum = a => a.reduce((x,y) => x+y, 0);
 const input = document.querySelector('#seed'), title = document.querySelector('#name');
 let latest = 0;
 
@@ -213,8 +239,10 @@ async function summon(seed){
   seed = String(seed).replace(/\D/g,'') || '0';
   input.value = seed;
   const id = ++latest;
-  const rng = await makeRng(seed);
+  const [rng, stats] = await Promise.all([makeRng(seed), baseStats(seed)]);
   if(id !== latest) return;
+  document.querySelector('#stats').innerHTML = [...stats.map((v,i) => [LABELS[i], v]), ['Total', sum(stats)], ['Average', (sum(stats)/6).toFixed(1)]]
+    .map(([k,v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
   if(monster){
     scene.remove(monster);
     monster.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
@@ -233,12 +261,56 @@ async function summon(seed){
   try { history.replaceState(null, '', '#' + seed); } catch {}
 }
 
-const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+const TOTAL = 1111;
+const randomSeed = () => 1 + crypto.getRandomValues(new Uint32Array(1))[0] % TOTAL;
 const run = seed => summon(seed).catch(e => title.textContent = 'Error: ' + e.message);
 document.querySelector('#go').onclick = () => run(input.value);
 document.querySelector('#rand').onclick = () => run(randomSeed());
 input.onkeydown = e => { if(e.key === 'Enter') run(input.value); };
 
+// ---- List of creatures 1 to 1111 (each number is its seed) ----
+const dex = document.querySelector('#dex'), body = dex.querySelector('tbody'), progress = document.querySelector('#progress');
+const rows = [];
+let loading = false, sortBy = 0, ascending = true;
+const draw = () => {
+  const sorted = [...rows].sort((a,b) => (sortBy === 1 ? a[1].localeCompare(b[1]) : a[sortBy] - b[sortBy]) * (ascending ? 1 : -1));
+  body.innerHTML = sorted.map(r => `<tr data-seed="${r[0]}">${r.map(v => `<td>${v}</td>`).join('')}</tr>`).join('');
+};
+dex.querySelector('thead tr').innerHTML = COLUMNS.map(c => `<th>${c}</th>`).join('');
+dex.querySelector('thead').onclick = e => {
+  const i = e.target.cellIndex;
+  if(i === undefined || loading) return;
+  ascending = i === sortBy ? !ascending : i < 2; // stats start highest first
+  sortBy = i; draw();
+};
+async function fill(){
+  if(loading || rows.length === TOTAL) return;
+  loading = true;
+  try {
+    while(rows.length < TOTAL){
+      const seeds = Array.from({length:Math.min(25, TOTAL-rows.length)}, (_,i) => rows.length+i+1);
+      const made = await Promise.all(seeds.map(n => Promise.all([makeRng(n), baseStats(n)])));
+      const keep = [wings, tail]; // building replaces these; keep the on-screen monster's
+      made.forEach(([rng, st], i) => {
+        const m = build(rng);
+        m.g.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+        rows.push([seeds[i], m.name, ...st, sum(st), +(sum(st)/6).toFixed(1)]);
+      });
+      [wings, tail] = keep;
+      progress.textContent = `Loading ${rows.length} / ${TOTAL}`;
+      await new Promise(r => setTimeout(r));
+    }
+    progress.textContent = `${TOTAL} creatures · tap a heading to sort`;
+    draw();
+  } catch(e) { progress.textContent = 'Error: ' + e.message; }
+  loading = false;
+}
+document.querySelector('#list').onclick = () => { dex.hidden = false; fill(); };
+document.querySelector('#close').onclick = () => dex.hidden = true;
+body.onclick = e => {
+  const row = e.target.closest('tr');
+  if(row){ dex.hidden = true; run(row.dataset.seed); }
+};
 function resize(){
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = innerWidth/innerHeight;
